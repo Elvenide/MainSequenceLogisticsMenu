@@ -198,160 +198,194 @@ local function CheckAssemblerInventories(m, isRunning, machineStatus, inputs, ou
     return missingInputs, missingNames, outputFull
 end
 
-local function CollectStationLogisticsData(station, walkFrame)
+local CachedRecipeMeta = {} -- recAddr -> { craftSec, outputs = { { Item, CraftAmount } }, inputs = { { Item, CraftAmount } } }
+
+local function GetCachedRecipeMeta(rec)
+    if not Core.IsValidObj(rec) then return nil end
+    local addr = rec:GetAddress()
+    local cached = CachedRecipeMeta[addr]
+    if cached then return cached end
+
+    local craftSec = 1.0
+    local okSec, sec = pcall(function() return rec:GetCraftingSeconds() end)
+    if okSec and type(sec) == "number" and sec > 0.0001 then
+        craftSec = sec
+    end
+
+    local outputs = {}
+    local okOut, outStack = pcall(function() return rec.Output end)
+    if okOut and outStack and Core.IsValidObj(outStack.Item) then
+        outputs[#outputs + 1] = { Item = outStack.Item, CraftAmount = tonumber(outStack.Amount) or 1 }
+    else
+        local okOuts, outs = pcall(function() return rec:GetOutputs() end)
+        if okOuts and outs then
+            StationData.ForEachArray(outs, function(_, elem)
+                local st = Core.UnwrapStruct(elem)
+                if st and Core.IsValidObj(st.Item) then
+                    outputs[#outputs + 1] = { Item = st.Item, CraftAmount = tonumber(st.Amount) or 1 }
+                end
+            end)
+        end
+    end
+
+    local inputs = {}
+    local okIn, inArr = pcall(function() return rec.Inputs end)
+    if okIn and inArr then
+        StationData.ForEachArray(inArr, function(_, elem)
+            local st = Core.UnwrapStruct(elem)
+            if st and Core.IsValidObj(st.Item) then
+                inputs[#inputs + 1] = { Item = st.Item, CraftAmount = tonumber(st.Amount) or 1 }
+            end
+        end)
+    end
+
+    local meta = { craftSec = craftSec, outputs = outputs, inputs = inputs }
+    CachedRecipeMeta[addr] = meta
+    return meta
+end
+
+local function CollectStationLogisticsDataAsync(station, walkFrame, isCancelledFn, onDone)
     local machines = StationData.GetStationMachines(station, walkFrame)
+    local totalM = #machines
+    local idx = 1
 
     local containerItems = {} -- itemKey -> { Item = uobj, Amount = number }
     local assemblers = {}
     local stationProdRates = {} -- itemKey -> actual items/min
     local stationConsRates = {} -- itemKey -> active/starved items/min
-
     local stationProdItems = {} -- itemKey -> { Item = uobj, Rate = number }
-
     local seenMachines = {}
 
-    for _, m in ipairs(machines) do
-        local mAddr = m:GetAddress()
-        if not seenMachines[mAddr] then
-            seenMachines[mAddr] = true
-            local cat = StationData.GetMachineCategory(m)
+    local function StepCollect()
+        if isCancelledFn and isCancelledFn() then return end
+        local budgetEnd = os.clock() + 0.0025
+        local ops = 0
 
-            if cat == "Container" then
-                local inv = StationData.GetContainerInventory(m)
-                if Core.IsValidObj(inv) then
-                    local okSlots, slots = pcall(function() return inv:GetItemSlots() end)
-                    if okSlots and slots then
-                        StationData.ForEachArray(slots, function(_, elem)
-                            local st = Core.UnwrapStruct(elem)
-                            if st and Core.IsValidObj(st.Item) then
-                                local amt = tonumber(st.Amount) or 0
-                                if amt > 0 then
-                                    local k = GetItemKey(st.Item)
-                                    if not containerItems[k] then
-                                        containerItems[k] = { Item = st.Item, Amount = 0 }
+        while idx <= totalM and (ops < 12 or os.clock() < budgetEnd) and ops < 160 do
+            local m = machines[idx]
+            idx = idx + 1
+            ops = ops + 1
+            if Core.IsValidObj(m) then
+                local mAddr = m:GetAddress()
+                if not seenMachines[mAddr] then
+                    seenMachines[mAddr] = true
+                    local cat = StationData.GetMachineCategory(m)
+
+                    if cat == "Container" then
+                        local inv = StationData.GetContainerInventory(m)
+                        if Core.IsValidObj(inv) then
+                            local okSlots, slots = pcall(function() return inv:GetItemSlots() end)
+                            if okSlots and slots then
+                                StationData.ForEachArray(slots, function(_, elem)
+                                    local st = Core.UnwrapStruct(elem)
+                                    if st and Core.IsValidObj(st.Item) then
+                                        local amt = tonumber(st.Amount) or 0
+                                        if amt > 0 then
+                                            local k = GetItemKey(st.Item)
+                                            if not containerItems[k] then
+                                                containerItems[k] = { Item = st.Item, Amount = 0 }
+                                            end
+                                            containerItems[k].Amount = containerItems[k].Amount + amt
+                                        end
                                     end
-                                    containerItems[k].Amount = containerItems[k].Amount + amt
+                                end)
+                            end
+                        end
+                    elseif cat == "Assembler" then
+                        local rec = nil
+                        pcall(function() rec = m.Recipe end)
+
+                        local bonusMult = 1.0
+                        pcall(function()
+                            local bm = Core.GetFPFloat(m.BonusMultiplier)
+                            if bm > 0.0001 then bonusMult = bm end
+                        end)
+
+                        local isRunning, machineStatus = GetAssemblerRunState(m)
+                        local inputs = {}
+                        local outputs = {}
+                        local hasMissingInputs, missingNames, isOutputFull = false, {}, false
+
+                        local rMeta = GetCachedRecipeMeta(rec)
+                        if rMeta then
+                            local rateScale = (60.0 / rMeta.craftSec) * bonusMult
+                            for iOut = 1, #rMeta.outputs do
+                                local ro = rMeta.outputs[iOut]
+                                outputs[iOut] = { Item = ro.Item, Rate = ro.CraftAmount * rateScale, CraftAmount = ro.CraftAmount }
+                            end
+                            for iIn = 1, #rMeta.inputs do
+                                local ri = rMeta.inputs[iIn]
+                                inputs[iIn] = { Item = ri.Item, Rate = ri.CraftAmount * rateScale, CraftAmount = ri.CraftAmount }
+                            end
+
+                            hasMissingInputs, missingNames, isOutputFull = CheckAssemblerInventories(m, isRunning, machineStatus, inputs, outputs)
+
+                            for _, outp in ipairs(outputs) do
+                                local k = GetItemKey(outp.Item)
+                                if k then
+                                    if isRunning or isOutputFull then
+                                        stationProdRates[k] = (stationProdRates[k] or 0.0) + outp.Rate
+                                    end
+                                    if isRunning then
+                                        if not stationProdItems[k] then
+                                            stationProdItems[k] = { Item = outp.Item, Rate = 0.0 }
+                                        end
+                                        stationProdItems[k].Rate = stationProdItems[k].Rate + outp.Rate
+                                    end
                                 end
                             end
-                        end)
+
+                            if (isRunning or hasMissingInputs) and machineStatus ~= 2 and machineStatus ~= 3 then
+                                for _, inp in ipairs(inputs) do
+                                    local k = GetItemKey(inp.Item)
+                                    if k then
+                                        stationConsRates[k] = (stationConsRates[k] or 0.0) + inp.Rate
+                                    end
+                                end
+                            end
+                        end
+
+                        assemblers[#assemblers + 1] = {
+                            Machine = m,
+                            Addr = mAddr,
+                            Name = StationData.GetMachineDisplayName(m),
+                            HasRecipe = Core.IsValidObj(rec),
+                            IsRunning = isRunning,
+                            MachineStatus = machineStatus,
+                            HasMissingInputs = hasMissingInputs,
+                            MissingInputNames = missingNames,
+                            IsOutputFull = isOutputFull,
+                            Inputs = inputs,
+                            Outputs = outputs,
+                        }
                     end
                 end
-            elseif cat == "Assembler" then
-                local rec = nil
-                pcall(function() rec = m.Recipe end)
-
-                local bonusMult = 1.0
-                pcall(function()
-                    local bm = Core.GetFPFloat(m.BonusMultiplier)
-                    if bm > 0.0001 then bonusMult = bm end
-                end)
-
-                local isRunning, machineStatus = GetAssemblerRunState(m)
-                local craftSec = 1.0
-                local inputs = {}
-                local outputs = {}
-                local hasMissingInputs, missingNames, isOutputFull = false, {}, false
-
-                if Core.IsValidObj(rec) then
-                    local okSec, sec = pcall(function() return rec:GetCraftingSeconds() end)
-                    if okSec and type(sec) == "number" and sec > 0.0001 then
-                        craftSec = sec
-                    end
-
-                    -- Outputs
-                    local okOut, outStack = pcall(function() return rec.Output end)
-                    if okOut and outStack and Core.IsValidObj(outStack.Item) then
-                        local amt = tonumber(outStack.Amount) or 1
-                        local rate = (amt * 60.0 / craftSec) * bonusMult
-                        table.insert(outputs, { Item = outStack.Item, Rate = rate, CraftAmount = amt })
-                    else
-                        local okOuts, outs = pcall(function() return rec:GetOutputs() end)
-                        if okOuts and outs then
-                            StationData.ForEachArray(outs, function(_, elem)
-                                local st = Core.UnwrapStruct(elem)
-                                if st and Core.IsValidObj(st.Item) then
-                                    local amt = tonumber(st.Amount) or 1
-                                    local rate = (amt * 60.0 / craftSec) * bonusMult
-                                    table.insert(outputs, { Item = st.Item, Rate = rate, CraftAmount = amt })
-                                end
-                            end)
-                        end
-                    end
-
-                    -- Inputs
-                    local okIn, inArr = pcall(function() return rec.Inputs end)
-                    if okIn and inArr then
-                        StationData.ForEachArray(inArr, function(_, elem)
-                            local st = Core.UnwrapStruct(elem)
-                            if st and Core.IsValidObj(st.Item) then
-                                local amt = tonumber(st.Amount) or 1
-                                local rate = (amt * 60.0 / craftSec) * bonusMult
-                                table.insert(inputs, { Item = st.Item, Rate = rate, CraftAmount = amt })
-                            end
-                        end)
-                    end
-
-                    hasMissingInputs, missingNames, isOutputFull = CheckAssemblerInventories(m, isRunning, machineStatus, inputs, outputs)
-
-                    -- Total Production reflects ONLY actual currently running output;
-                    -- stationProdRates also counts Output Full machines so backed-up producers don't report fake deficits.
-                    for _, outp in ipairs(outputs) do
-                        local k = GetItemKey(outp.Item)
-                        if k then
-                            if isRunning or isOutputFull then
-                                stationProdRates[k] = (stationProdRates[k] or 0.0) + outp.Rate
-                            end
-                            if isRunning then
-                                if not stationProdItems[k] then
-                                    stationProdItems[k] = { Item = outp.Item, Rate = 0.0 }
-                                end
-                                stationProdItems[k].Rate = stationProdItems[k].Rate + outp.Rate
-                            end
-                        end
-                    end
-
-                    -- Demand counts running or input-starved machines (not output-full, unpowered, or invalid config)
-                    if (isRunning or hasMissingInputs) and machineStatus ~= 2 and machineStatus ~= 3 then
-                        for _, inp in ipairs(inputs) do
-                            local k = GetItemKey(inp.Item)
-                            if k then
-                                stationConsRates[k] = (stationConsRates[k] or 0.0) + inp.Rate
-                            end
-                        end
-                    end
-                end
-
-                table.insert(assemblers, {
-                    Machine = m,
-                    Addr = mAddr,
-                    Name = StationData.GetMachineDisplayName(m),
-                    HasRecipe = Core.IsValidObj(rec),
-                    IsRunning = isRunning,
-                    MachineStatus = machineStatus,
-                    HasMissingInputs = hasMissingInputs,
-                    MissingInputNames = missingNames,
-                    IsOutputFull = isOutputFull,
-                    Inputs = inputs,
-                    Outputs = outputs,
-                })
             end
+        end
+
+        if idx <= totalM then
+            ExecuteInGameThreadAfterFrames(1, StepCollect)
+            return
+        end
+
+        local sortedItems = {}
+        for _, entry in pairs(containerItems) do
+            sortedItems[#sortedItems + 1] = entry
+        end
+        table.sort(sortedItems, function(a, b) return a.Amount > b.Amount end)
+
+        local sortedProdTotals = {}
+        for _, entry in pairs(stationProdItems) do
+            sortedProdTotals[#sortedProdTotals + 1] = entry
+        end
+        table.sort(sortedProdTotals, function(a, b) return a.Rate > b.Rate end)
+
+        if not (isCancelledFn and isCancelledFn()) and type(onDone) == "function" then
+            onDone(sortedItems, assemblers, stationProdRates, stationConsRates, sortedProdTotals)
         end
     end
 
-    -- Sort container items by descending amount
-    local sortedItems = {}
-    for _, entry in pairs(containerItems) do
-        table.insert(sortedItems, entry)
-    end
-    table.sort(sortedItems, function(a, b) return a.Amount > b.Amount end)
-
-    local sortedProdTotals = {}
-    for _, entry in pairs(stationProdItems) do
-        table.insert(sortedProdTotals, entry)
-    end
-    table.sort(sortedProdTotals, function(a, b) return a.Rate > b.Rate end)
-
-    return sortedItems, assemblers, stationProdRates, stationConsRates, sortedProdTotals
+    ExecuteInGameThreadAfterFrames(1, StepCollect)
 end
 
 --------------------------------------------------------------------------------
@@ -430,6 +464,11 @@ end
 
 local function CloseLogisticsWindow()
     ActiveLogisticsVisible = false
+    if ActiveLogisticsUI then
+        ActiveLogisticsUI.CollectActive = false
+        ActiveLogisticsUI.MachStreamActive = false
+        ActiveLogisticsUI.RefreshGen = (ActiveLogisticsUI.RefreshGen or 0) + 1
+    end
     if Core.IsValidObj(ActiveLogisticsWin) then
         pcall(function() ActiveLogisticsWin:SetVisibility(1) end) -- Collapsed for instant reopen (learning.md §8)
     end
@@ -610,8 +649,8 @@ local function PopulateStorageSection(ui, items)
         end)
     end
 
-    -- Fast in-place update when the set/order of stored item types hasn't changed
-    if ui.LastStorageOrderSig == orderSig and ui.StorageSlots then
+    -- Fast in-place update whenever the slot count hasn't changed (even if two items swapped sort order!)
+    if ui.StorageSlots and #ui.StorageSlots == #items then
         local allOk = true
         for idx, entry in ipairs(items) do
             local slotW = ui.StorageSlots[idx]
@@ -624,7 +663,10 @@ local function PopulateStorageSection(ui, items)
                 break
             end
         end
-        if allOk then return end
+        if allOk then
+            ui.LastStorageOrderSig = orderSig
+            return
+        end
     end
 
     ui.LastStorageOrderSig = orderSig
@@ -900,7 +942,7 @@ local function PopulateMachinesSection(ui, assemblers, prodRates, consRates)
             ui.MachineRows[nextIdx] = BuildMachineRow(ui, entry, info, prodRates, consRates)
             nextIdx = nextIdx + 1
             builtThisFrame = builtThisFrame + 1
-            if builtThisFrame >= 6 and (os.clock() - tStart) >= 0.005 then
+            if builtThisFrame >= 2 and ((os.clock() - tStart) >= 0.0025 or builtThisFrame >= 10) then
                 break
             end
         end
@@ -920,6 +962,7 @@ end
 
 local function RefreshLogisticsUI(ui)
     if not ui or not Core.IsValidObj(ui.Window) then return false end
+    if ui.CollectActive then return true end
     local pc = Core.IsValidObj(ui.PC) and ui.PC or Core.GetLocalPlayerController()
     local station, walkFrame = ui.Station, ui.WalkFrame
     if Core.IsValidObj(pc) then
@@ -932,10 +975,20 @@ local function RefreshLogisticsUI(ui)
         end
     end
 
-    local items, assemblers, prodRates, consRates, prodTotals = CollectStationLogisticsData(station, walkFrame)
-    PopulateStorageSection(ui, items)
-    PopulateTotalProductionSection(ui, prodTotals)
-    PopulateMachinesSection(ui, assemblers, prodRates, consRates)
+    ui.CollectActive = true
+    ui.RefreshGen = (ui.RefreshGen or 0) + 1
+    local myRefGen = ui.RefreshGen
+    local function isCancelled()
+        return (not ActiveLogisticsVisible) or ActiveLogisticsUI ~= ui or ui.RefreshGen ~= myRefGen or not Core.IsValidObj(ui.Window)
+    end
+
+    CollectStationLogisticsDataAsync(station, walkFrame, isCancelled, function(items, assemblers, prodRates, consRates, prodTotals)
+        ui.CollectActive = false
+        if isCancelled() then return end
+        PopulateStorageSection(ui, items)
+        PopulateTotalProductionSection(ui, prodTotals)
+        PopulateMachinesSection(ui, assemblers, prodRates, consRates)
+    end)
     return true
 end
 
@@ -953,13 +1006,13 @@ local function StartLogisticsLivePoll(win, ui)
             return
         end
 
-        if not ui.MachStreamActive then
+        if not ui.MachStreamActive and not ui.CollectActive then
             pcall(RefreshLogisticsUI, ui)
         end
-        ExecuteInGameThreadWithDelay(1500, PollTick)
+        ExecuteInGameThreadWithDelay(2500, PollTick)
     end
 
-    ExecuteInGameThreadWithDelay(1500, PollTick)
+    ExecuteInGameThreadWithDelay(2500, PollTick)
 end
 
 local function OpenLogisticsWindow()
@@ -1222,6 +1275,7 @@ end
 function Feature.OnMapLoad()
     DestroyLogisticsWindow()
     CachedWidgetClasses = {}
+    CachedRecipeMeta = {}
     CachedWblCDO = nil
 end
 
