@@ -1274,6 +1274,8 @@ end
 
 function Feature.OnMapLoad()
     DestroyLogisticsWindow()
+    StationData.InvalidateCaches()
+    HudIndicator.PruneCaches()
     CachedWidgetClasses = {}
     CachedRecipeMeta = {}
     CachedWblCDO = nil
