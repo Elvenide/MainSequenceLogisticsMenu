@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icon.png" alt="Elvenide's Logistics Menu" width="128" height="128" />
+</p>
+
 # Elvenide's Logistics Menu
 
 **Elvenide's Logistics Menu** is a station-wide logistics dashboard for **Main Sequence** showing stored items, machine statuses, and live production/consumption rates, built with UE4SS Lua.
